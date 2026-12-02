@@ -3,6 +3,7 @@
 import os
 from pathlib import PurePosixPath
 from urllib.parse import quote
+from uuid import uuid4
 
 import httpx
 
@@ -19,8 +20,18 @@ class WorkspaceTransfer:
             raise RedactionError("Workspace API URL must be configured on the redaction MCP.")
         self.params = {"guid": guid}
 
+    def file_url(self, path: str) -> str:
+        return f"{self.url}/v1/files/{quote(path.lstrip('/'))}"
+
+    async def available_destination(self, path: PurePosixPath) -> PurePosixPath:
+        async with self.client.stream("GET", self.file_url(path.as_posix()), params=self.params) as response:
+            if response.status_code == 404:
+                return path
+            response.raise_for_status()
+            return path.with_name(f"{path.stem}_{uuid4().hex[:12]}.pdf")
+
     async def read_pdf(self, path: str) -> bytes:
-        url = f"{self.url}/v1/files/{quote(path.lstrip('/'))}"
+        url = self.file_url(path)
         try:
             async with self.client.stream("GET", url, params=self.params) as response:
                 response.raise_for_status()
@@ -39,6 +50,7 @@ class WorkspaceTransfer:
         if len(content) > MAX_EXPORT_BYTES:
             raise RedactionError("PDF exceeds the export limit.")
         try:
+            destination = await self.available_destination(destination)
             response = await self.client.post(
                 f"{self.url}/v1/files",
                 params=self.params,

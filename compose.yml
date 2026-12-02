@@ -4,15 +4,7 @@ services:
   redaction-mcp:
     build: .
     env_file: .env
-    environment:
-      REDACTION_TRANSFER_DIR: /var/spool/redaction
     extra_hosts:
       - host.docker.internal:host-gateway
     ports:
       - "${REDACTION_MCP_BIND:-127.0.0.1}:8092:8092"
-    volumes:
-      - redaction-transfer:/var/spool/redaction
-
-volumes:
-  redaction-transfer:
-    name: ${REDACTION_TRANSFER_VOLUME:-redaction-transfer}

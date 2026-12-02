@@ -3,8 +3,7 @@ import asyncio
 import io
 import json
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
-from uuid import uuid4
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from PIL import Image, ImageDraw
@@ -52,21 +51,25 @@ def source_pdf(kind):
 
 
 async def redact_file(workspace, path, *, password=None):
-    transfer = workspace.parent / 'transfer' / uuid4().hex
-    transfer.mkdir()
-    (transfer / 'input.pdf').write_bytes((workspace / path).read_bytes())
-    args = {'transfer_id': transfer.name}
-    if password is not None:
-        args['password'] = password
-    result = await server.mcp.call_tool('redact_pdf_personal_data', args)
+    async def read_pdf(source):
+        return (workspace / source.lstrip("/")).read_bytes()
+
+    async def save_pdf(destination, content):
+        path = workspace / destination.as_posix().lstrip("/")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+        return destination.as_posix()
+
+    transfer = SimpleNamespace(read_pdf=read_pdf, save_pdf=save_pdf)
+    args = {"path": path, "guid": "test-session", "password": password}
+    with patch.object(server, "WorkspaceTransfer", return_value=transfer):
+        result = await server.mcp.call_tool("redact_pdf_personal_data", args)
     if isinstance(result, tuple):
         result, _ = result
     assert len(result) == 1
     response = json.loads(result[0].text)
-    output = transfer / 'result.pdf'
-    response['artifact_created'] = output.is_file()
-    if output.is_file():
-        response['output_path'] = output
+    if response["artifact_created"]:
+        response["output_path"] = workspace / response["output_path"].lstrip("/")
     return response
 
 
@@ -74,9 +77,6 @@ async def redact_file(workspace, path, *, password=None):
 def prepared(tmp_path, monkeypatch):
     workspace = tmp_path / 'workspace'
     workspace.mkdir()
-    transfer_root = tmp_path / 'transfer'
-    transfer_root.mkdir()
-    monkeypatch.setenv('REDACTION_TRANSFER_DIR', str(transfer_root))
     monkeypatch.setattr(server.VisionConfig, 'from_env', lambda: SimpleNamespace())
     monkeypatch.setattr(server, '_render_lock', asyncio.Lock())
     vision = AsyncMock(return_value=DETECTION)
