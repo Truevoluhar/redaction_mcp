@@ -3,17 +3,21 @@ import asyncio
 import logging
 import os
 import re
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+
+import httpx
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
 from redaction_mcp.engine import MAX_PDF_BYTES, RedactionError, redact_pdf
 from redaction_mcp.vision import VisionConfig
+from redaction_mcp.workspace import WorkspaceTransfer
 
 LOGGER = logging.getLogger(__name__)
 mcp = FastMCP(
-    "pdf-redaction", host="0.0.0.0", port=8092, stateless_http=True, json_response=True,
+    "pdf-redaction", host=os.getenv("REDACTION_MCP_HOST", "0.0.0.0"),
+    port=8092, stateless_http=True, json_response=True,
     transport_security=TransportSecuritySettings(
         allowed_hosts=os.getenv(
             "REDACTION_MCP_ALLOWED_HOSTS", "redaction-mcp:*,localhost:*,127.0.0.1:*",
@@ -24,9 +28,35 @@ _render_lock = asyncio.Lock()
 
 
 @mcp.tool()
-async def redact_pdf_personal_data(transfer_id: str, password: str | None = None) -> dict:
-    """Redact a staged scanned or electronic PDF and produce a copy for human review."""
-    if not re.fullmatch(r"[a-f0-9]{32}", transfer_id):
+async def redact_pdf_personal_data(
+    transfer_id: str | None = None,
+    password: str | None = None,
+    path: str | None = None,
+    output_path: str | None = None,
+    guid: str | None = None,
+) -> dict:
+    """Redact a scanned or electronic PDF and produce a copy for human review."""
+    if path is not None or output_path is not None or guid is not None:
+        if not guid or not path or not output_path:
+            return {"error": "Workspace redaction requires a session, an input path and an export path."}
+        if ".." in PurePosixPath(path).parts:
+            return {"error": "Invalid workspace input path."}
+        destination = PurePosixPath(output_path)
+        if destination.parts[:2] != ("/", "exports") or ".." in destination.parts or destination.suffix.lower() != ".pdf":
+            return {"error": "Use a PDF destination under /exports/."}
+        try:
+            async with _render_lock, httpx.AsyncClient(timeout=90, trust_env=False) as client:
+                transfer = WorkspaceTransfer(client, guid)
+                content = await transfer.read_pdf(path)
+                output, result = await redact_pdf(content, VisionConfig.from_env(), password=password)
+                saved = await transfer.save_pdf(destination, output)
+                return {**result, "output_path": saved}
+        except RedactionError as exc:
+            return {"error": str(exc)}
+        except Exception as exc:
+            LOGGER.error("Workspace PDF redaction failed: %s", type(exc).__name__)
+            return {"error": "PDF redaction failed in the MCP service. Check the service logs."}
+    if not transfer_id or not re.fullmatch(r"[a-f0-9]{32}", transfer_id):
         return {"error": "Invalid PDF transfer identifier."}
     root = Path(os.getenv("REDACTION_TRANSFER_DIR", "/var/spool/redaction"))
     folder = root / transfer_id
@@ -55,4 +85,6 @@ async def redact_pdf_personal_data(transfer_id: str, password: str | None = None
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
+    # Workspace API places its session credential in the query string.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     mcp.run(transport="streamable-http")
