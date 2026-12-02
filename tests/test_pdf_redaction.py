@@ -1,0 +1,350 @@
+"""Real PDF rendering/export regression tests; vision is deterministic and offline."""
+import asyncio
+import io
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from uuid import uuid4
+
+import pytest
+from PIL import Image, ImageDraw
+from pypdf import PdfReader, PdfWriter
+from reportlab.lib.utils import ImageReader
+from reportlab.pdfgen.canvas import Canvas
+
+from redaction_mcp import engine as redaction, server
+from redaction_mcp.vision import VisionResponseTruncated
+
+ACTUAL_VISUAL_REVIEW = redaction._review_visible_regions
+DETECTION = json.dumps({'redactions': [{'type': 'private_name', 'bbox': [0.2, 0.2, 0.7, 0.55],
+                                      'value': 'Synthetic Private Value'}], 'uncertain': False})
+
+
+def source_pdf(kind):
+    stream = io.BytesIO()
+    canvas = Canvas(stream, pagesize=(200, 300) if kind == 'rotated' else (200, 200))
+    canvas.setAuthor('Synthetic Private Metadata')
+    for page_kind in (('electronic', 'scan') if kind == 'mixed' else (kind,)):
+        if page_kind in ('scan', 'hybrid'):
+            image = Image.new('RGB', (400, 400), 'white')
+            ImageDraw.Draw(image).text((80, 120), 'Synthetic private value', fill='red')
+            canvas.drawImage(ImageReader(image), 0, 0, width=200, height=200)
+        if page_kind in ('electronic', 'hybrid', 'rotated', 'broken_text'):
+            text = canvas.beginText(40, 120)
+            if page_kind == 'hybrid':
+                text.setTextRenderMode(3)  # Invisible searchable layer over a scan.
+            text.textLine('Synthetic Private Value')
+            canvas.drawText(text)
+        if page_kind == 'form':
+            canvas.acroForm.textfield(name='private', value='Synthetic Private Value',
+                                     x=40, y=100, width=100, height=30)
+        canvas.drawString(5, 10, 'PUBLIC FOOTER')
+        canvas.showPage()
+    canvas.save()
+    content = stream.getvalue()
+    if kind == 'rotated':
+        writer = PdfWriter()
+        writer.add_page(PdfReader(io.BytesIO(content)).pages[0].rotate(90))
+        stream = io.BytesIO()
+        writer.write(stream)
+        content = stream.getvalue()
+    return content
+
+
+async def redact_file(workspace, path, *, password=None):
+    transfer = workspace.parent / 'transfer' / uuid4().hex
+    transfer.mkdir()
+    (transfer / 'input.pdf').write_bytes((workspace / path).read_bytes())
+    args = {'transfer_id': transfer.name}
+    if password is not None:
+        args['password'] = password
+    result = await server.mcp.call_tool('redact_pdf_personal_data', args)
+    if isinstance(result, tuple):
+        result, _ = result
+    assert len(result) == 1
+    response = json.loads(result[0].text)
+    output = transfer / 'result.pdf'
+    response['artifact_created'] = output.is_file()
+    if output.is_file():
+        response['output_path'] = output
+    return response
+
+
+@pytest.fixture
+def prepared(tmp_path, monkeypatch):
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    transfer_root = tmp_path / 'transfer'
+    transfer_root.mkdir()
+    monkeypatch.setenv('REDACTION_TRANSFER_DIR', str(transfer_root))
+    monkeypatch.setattr(server.VisionConfig, 'from_env', lambda: SimpleNamespace())
+    monkeypatch.setattr(server, '_render_lock', asyncio.Lock())
+    vision = AsyncMock(return_value=DETECTION)
+    monkeypatch.setattr(redaction, 'ask_vision', vision)
+    monkeypatch.setattr(redaction, '_ocr_boxes', lambda image: ([], ''))
+    monkeypatch.setattr(redaction, '_review_visible_regions', AsyncMock(return_value=([], False)))
+    return workspace, vision
+
+
+@pytest.mark.parametrize('kind', ['scan', 'electronic', 'hybrid', 'mixed', 'rotated', 'form', 'broken_text'])
+def test_redaction_bakes_masks_into_all_pdf_types(prepared, monkeypatch, kind):
+    workspace, vision = prepared
+    original = source_pdf(kind)
+    (workspace / 'source.pdf').write_bytes(original)
+    if kind == 'broken_text':
+        # An input text extractor can be unusable; rendering must not call it.
+        import pypdf
+        read_pdf = pypdf.PdfReader
+        def reject_input_parser(stream, *args, **kwargs):
+            if hasattr(stream, 'getvalue') and stream.getvalue() == original:
+                raise ValueError('Unusable input text layer')
+            return read_pdf(stream, *args, **kwargs)
+        monkeypatch.setattr(pypdf, 'PdfReader', reject_input_parser)
+    result = asyncio.run(redact_file(workspace, 'source.pdf'))
+    assert result['status'] == 'review_required'
+    assert result['artifact_created'] and result['redaction_applied']
+    assert not result['verified']
+    assert result['processing_mode'] == 'rendered_pages'
+    expected_pages = 2 if kind == 'mixed' else 1
+    assert result['pages'] == expected_pages
+    assert vision.await_count == expected_pages
+    if kind == 'form':
+        # The model must actually receive the filled widget, not a blank page.
+        sent = Image.open(io.BytesIO(vision.await_args.args[1])).convert('L')
+        field = sent.crop((int(sent.width * .22), int(sent.height * .35),
+                           int(sent.width * .65), int(sent.height * .50)))
+        assert field.getextrema()[0] < 100
+    assert (workspace / 'source.pdf').read_bytes() == original
+    output = result['output_path']
+    reader = PdfReader(output)
+    assert len(reader.pages) == expected_pages
+    if kind == 'rotated':
+        assert abs(float(reader.pages[0].mediabox.width) - 300) < 1
+        assert abs(float(reader.pages[0].mediabox.height) - 200) < 1
+    assert not reader.get_fields()
+    assert 'Synthetic Private Metadata' not in str(reader.metadata)
+    for page in reader.pages:
+        assert not page.extract_text().strip()
+        assert not page.get('/Annots')
+        image = page.images[0].image.convert('RGB')
+        assert image.getpixel((int(image.width * 0.4), int(image.height * 0.35))) == (0, 0, 0)
+        assert min(image.getpixel((5, 5))) > 240
+
+
+def test_failed_ocr_does_not_block_valid_vision_masks(prepared, monkeypatch):
+    workspace, vision = prepared
+    (workspace / 'scan.pdf').write_bytes(source_pdf('scan'))
+    def broken_ocr(image):
+        raise redaction.RedactionError('OCR unavailable')
+    monkeypatch.setattr(redaction, '_ocr_boxes', broken_ocr)
+    result = asyncio.run(redact_file(workspace, 'scan.pdf'))
+    assert result['artifact_created'] and result['redaction_regions'] == 1
+    assert result['ocr_unavailable_pages'] == [1]
+    assert result['warnings']
+    assert not result['verified']
+
+
+def test_bad_locations_still_produce_an_explicitly_incomplete_export(prepared, monkeypatch):
+    workspace, _ = prepared
+    (workspace / 'scan.pdf').write_bytes(source_pdf('scan'))
+    monkeypatch.setattr(redaction, 'ask_vision', AsyncMock(return_value=json.dumps({
+        'redactions': [{'type': 'private_name', 'bbox': [0, 0, 0, 0], 'value': 'Private'}],
+        'uncertain': True})))
+    result = asyncio.run(redact_file(workspace, 'scan.pdf'))
+    assert result['artifact_created'] and result['partial_result']
+    assert not result['redaction_applied'] and not result['verified']
+    assert result['incomplete_pages'] == result['pages_without_redactions'] == [1]
+    assert result['page_results'][0]['unresolved_regions'] == 1
+    assert result['output_path'].exists()
+
+
+def test_zero_masks_remain_explicitly_unverified(prepared, monkeypatch):
+    workspace, _ = prepared
+    (workspace / 'scan.pdf').write_bytes(source_pdf('scan'))
+    monkeypatch.setattr(redaction, 'ask_vision', AsyncMock(return_value=json.dumps({
+        'redactions': [], 'uncertain': True})))
+    result = asyncio.run(redact_file(workspace, 'scan.pdf'))
+    assert not result['redaction_applied'] and not result['verified']
+    assert result['warnings'] and result['review_required_pages'] == [1]
+
+
+def test_encrypted_pdf_requires_correct_password_and_redacts_with_it(prepared):
+    workspace, vision = prepared
+    writer = PdfWriter()
+    writer.add_page(PdfReader(io.BytesIO(source_pdf('electronic'))).pages[0])
+    writer.encrypt('test-password')
+    stream = io.BytesIO()
+    writer.write(stream)
+    (workspace / 'locked.pdf').write_bytes(stream.getvalue())
+    for password in (None, 'incorrect'):
+        result = asyncio.run(redact_file(workspace, 'locked.pdf', password=password))
+        assert not result['artifact_created']
+        assert 'password' in result['error']
+    vision.assert_not_awaited()
+    result = asyncio.run(redact_file(workspace, 'locked.pdf', password='test-password'))
+    assert result['artifact_created']
+    assert not PdfReader(result['output_path']).is_encrypted
+    assert 'test-password' not in json.dumps(result, default=str)
+
+
+def test_native_page_work_finishes_before_cancellation_can_close_resources():
+    import threading
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        release = threading.Event()
+        finished = threading.Event()
+        def work():
+            loop.call_soon_threadsafe(entered.set)
+            release.wait(timeout=2)
+            finished.set()
+        task = asyncio.create_task(redaction._run_page_work(work))
+        await entered.wait()
+        task.cancel()
+        await asyncio.sleep(0)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert finished.is_set()
+    asyncio.run(exercise())
+
+
+def test_unrenderable_pdf_returns_actual_reason_without_export(prepared):
+    workspace, vision = prepared
+    (workspace / 'bad.pdf').write_bytes(b'not a PDF')
+    result = asyncio.run(redact_file(workspace, 'bad.pdf'))
+    assert not result['artifact_created']
+    assert 'could not be rendered' in result['error']
+    vision.assert_not_awaited()
+
+
+@pytest.mark.parametrize('raw,expected', [
+    ('{"redactions":[{"type":"name","bbox":[0.1,0.2,0.3,0.4],"value":"A"},'
+     '{"type":"name","bbox":[0.4,0.5,', 1),
+    ('{"redactions":[{"type":"name","bbox":[0.1,0.2,', 0),
+    ('{"redactions":[],"uncertain":false}', 0),
+    ('not json', 0),
+])
+def test_truncated_recovery_only_accepts_complete_objects(raw, expected):
+    data = redaction._recover_truncated_detections(raw)
+    assert len(data['redactions']) == expected
+    assert data['uncertain'] is True
+
+
+def test_second_page_truncation_preserves_all_pages_and_completed_masks(prepared, monkeypatch):
+    workspace, _ = prepared
+    (workspace / 'mixed.pdf').write_bytes(source_pdf('mixed'))
+    complete = json.loads(DETECTION)['redactions'][0]
+    partial = '{"redactions":[' + json.dumps(complete) + ',{"type":"name","bbox":[0.8,'
+    monkeypatch.setattr(redaction, 'ask_vision', AsyncMock(side_effect=[
+        DETECTION, VisionResponseTruncated('redaction_detection_page_2', partial),
+    ]))
+    result = asyncio.run(redact_file(workspace, 'mixed.pdf'))
+    assert result['artifact_created'] and result['redaction_regions'] == 2
+    assert result['incomplete_pages'] == [2]
+    assert not result['pages_without_redactions']
+    assert 'vision_response_truncated' in result['page_results'][1]['issues']
+    reader = PdfReader(result['output_path'])
+    assert len(reader.pages) == 2
+    # The warning is appended to the incomplete page, leaving source content in place.
+    assert float(reader.pages[1].mediabox.height) > float(reader.pages[0].mediabox.height)
+    for page in reader.pages:
+        assert not page.extract_text().strip()
+        image = page.images[0].image.convert('RGB')
+        assert image.getpixel((int(image.width * .4), int(image.width * .35))) == (0, 0, 0)
+    last_image = reader.pages[1].images[0].image.convert('RGB')
+    assert last_image.getpixel((last_image.width - 2, last_image.height - 2)) == (255, 235, 165)
+
+
+@pytest.mark.parametrize('failure', [RuntimeError('Provider unavailable'),
+                                   redaction.RedactionError('Bad model JSON')])
+def test_detection_failure_returns_marked_review_copy_even_without_masks(prepared, monkeypatch, failure):
+    workspace, _ = prepared
+    (workspace / 'scan.pdf').write_bytes(source_pdf('scan'))
+    monkeypatch.setattr(redaction, 'ask_vision', AsyncMock(side_effect=failure))
+    result = asyncio.run(redact_file(workspace, 'scan.pdf'))
+    assert result['artifact_created']
+    assert result['partial_result'] and not result['verified']
+    assert not result['redaction_applied']
+    assert result['pages_without_redactions'] == [1]
+    assert result['output_path'].exists()
+
+
+def test_ocr_identifiers_still_redacted_when_vision_fails(prepared, monkeypatch):
+    workspace, _ = prepared
+    (workspace / 'scan.pdf').write_bytes(source_pdf('scan'))
+    monkeypatch.setattr(redaction, 'ask_vision', AsyncMock(side_effect=RuntimeError('Provider unavailable')))
+    words = [{'text': 'test@example.invalid', 'left': 90, 'top': 100, 'width': 100, 'height': 20, 'line': (1,1,1)}]
+    monkeypatch.setattr(redaction, '_ocr_boxes', lambda image: (words, 'test@example.invalid'))
+    result = asyncio.run(redact_file(workspace, 'scan.pdf'))
+    assert result['artifact_created'] and result['redaction_regions'] == 1
+    assert result['partial_result'] and not result['pages_without_redactions']
+
+
+def test_complete_masks_survive_alongside_an_unlocatable_detection(prepared, monkeypatch):
+    workspace, _ = prepared
+    (workspace / 'scan.pdf').write_bytes(source_pdf('scan'))
+    data = json.loads(DETECTION)
+    data['redactions'].append({'type':'name', 'value':'Unknown', 'bbox':[0,0,0,0]})
+    monkeypatch.setattr(redaction, 'ask_vision', AsyncMock(return_value=json.dumps(data)))
+    result = asyncio.run(redact_file(workspace, 'scan.pdf'))
+    assert result['artifact_created'] and result['redaction_regions'] == 1
+    assert result['page_results'][0]['unresolved_regions'] == 1
+    assert result['partial_result']
+
+
+def test_visual_mask_uses_nearby_occurrence_and_preserves_other_occurrence():
+    image = Image.new("RGB", (400, 400), "white")
+    words = [
+        {"text": "Alex", "left": 20, "top": y, "width": 22, "height": 14, "line": (1, 1, line)}
+        for line, y in ((1, 40), (2, 300))
+    ]
+    match = redaction.Region("private_name", (0.04, 0.74, 0.11, 0.79), "Alex")
+    with redaction._apply_regions(image, [match], ocr_words=words) as output:
+        assert output.getpixel((30, 307)) == (0, 0, 0)
+        assert output.getpixel((30, 47)) == (255, 255, 255)
+
+
+def test_second_visual_pass_covers_missed_data_and_maps_crop_coordinates(prepared, monkeypatch):
+    workspace, _ = prepared
+    (workspace / "scan.pdf").write_bytes(source_pdf("scan"))
+    no_findings = '{"redactions":[],"uncertain":false}'
+    monkeypatch.setattr(redaction, "_review_visible_regions", ACTUAL_VISUAL_REVIEW)
+    monkeypatch.setattr(redaction, "ask_vision", AsyncMock(side_effect=[
+        no_findings, no_findings,
+        json.dumps({"redactions": [{"type": "private_name", "bbox": [.2, .5, .4, .65],
+                                    "value": "Synthetic handwriting"}], "uncertain": False}),
+    ]))
+    result = asyncio.run(redact_file(workspace, "scan.pdf"))
+    assert result["page_results"][0]["additional_review_regions"] == 1
+    assert result["pages_without_redactions"] == []
+    with PdfReader(result["output_path"]).pages[0].images[0].image.convert("RGB") as image:
+        assert image.getpixel((int(image.width * .3), int(image.height * .75))) == (0, 0, 0)
+        assert image.getpixel((int(image.width * .3), int(image.height * .35))) != (0, 0, 0)
+
+
+def test_vertical_document_number_preserves_its_label_when_vision_disagrees():
+    exact = redaction.Region("document_number", (.95, .6, .96, .67), "TEST-2048", localized=True)
+    label = redaction.Region("document number", (.94, .46, .96, .60), "Document number")
+    wrong_orientation = redaction.Region("identifikator dokumenta", (.90, .57, .98, .59), "TSET-2840")
+    unrelated = redaction.Region("private_name", (.10, .20, .30, .23), "Alex Example")
+    kept, needs_review = redaction._reconcile_document_regions([label, wrong_orientation, unrelated], [exact])
+    assert kept == [unrelated]
+    assert needs_review
+    image = Image.new("RGB", (400, 400), "white")
+    with redaction._apply_regions(image, kept + [exact], ocr_words=[]) as output:
+        assert output.getpixel((382, 250)) == (0, 0, 0)
+        assert output.getpixel((382, 210)) == (255, 255, 255)
+
+
+def test_handwritten_name_grounding_covers_all_words_when_ocr_omits_a_letter():
+    image = Image.new("RGB", (450, 450), "white")
+    words = [
+        {"text": token, "left": left, "top": 100, "width": width, "height": 20, "line": (1, 1, 1)}
+        for token, left, width in (("Alex", 40, 35), ("xa", 85, 20), ("mple", 110, 40))
+    ]
+    guessed = redaction.Region("private_name", (.18, .24, .33, .29), "Alex Example")
+    with redaction._apply_regions(image, [guessed], ocr_words=words) as output:
+        assert output.getpixel((42, 110)) == (0, 0, 0)
+        assert output.getpixel((145, 110)) == (0, 0, 0)
+        assert output.getpixel((170, 110)) == (255, 255, 255)

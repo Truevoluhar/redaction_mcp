@@ -1,0 +1,7 @@
+mcp>=1.30,<2
+httpx>=0.28,<1
+Pillow>=10,<12
+pypdfium2>=4.30,<6
+pypdf>=5,<7
+reportlab>=4.2,<5
+pytesseract>=0.3.10,<1
