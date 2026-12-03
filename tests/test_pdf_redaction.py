@@ -77,6 +77,7 @@ async def redact_file(workspace, path, *, password=None):
 def prepared(tmp_path, monkeypatch):
     workspace = tmp_path / 'workspace'
     workspace.mkdir()
+    monkeypatch.setenv("REDACTION_UNCERTAIN_PAGE_POLICY", "preview")
     monkeypatch.setattr(server.VisionConfig, 'from_env', lambda: SimpleNamespace())
     monkeypatch.setattr(server, '_render_lock', asyncio.Lock())
     vision = AsyncMock(return_value=DETECTION)
@@ -272,9 +273,10 @@ def test_detection_failure_returns_marked_review_copy_even_without_masks(prepare
 
 def test_ocr_identifiers_still_redacted_when_vision_fails(prepared, monkeypatch):
     workspace, _ = prepared
-    (workspace / 'scan.pdf').write_bytes(source_pdf('scan'))
+    (workspace / 'scan.pdf').write_bytes(positioned_text_pdf(("test@example.invalid", 32, 150)))
     monkeypatch.setattr(redaction, 'ask_vision', AsyncMock(side_effect=RuntimeError('Provider unavailable')))
-    words = [{'text': 'test@example.invalid', 'left': 90, 'top': 100, 'width': 100, 'height': 20, 'line': (1,1,1)}]
+    monkeypatch.setattr(redaction, '_native_words', lambda *args: [])
+    words = [{'text': 'test@example.invalid', 'left': 96, 'top': 115, 'width': 360, 'height': 39, 'line': (1,1,1)}]
     monkeypatch.setattr(redaction, '_ocr_boxes', lambda image: (words, 'test@example.invalid'))
     result = asyncio.run(redact_file(workspace, 'scan.pdf'))
     assert result['artifact_created'] and result['redaction_regions'] == 1
@@ -307,19 +309,19 @@ def test_visual_mask_uses_nearby_occurrence_and_preserves_other_occurrence():
 
 def test_second_visual_pass_covers_missed_data_and_maps_crop_coordinates(prepared, monkeypatch):
     workspace, _ = prepared
-    (workspace / "scan.pdf").write_bytes(source_pdf("scan"))
+    (workspace / "scan.pdf").write_bytes(positioned_text_pdf(("Synthetic handwriting", 47, 48)))
     no_findings = '{"redactions":[],"uncertain":false}'
     monkeypatch.setattr(redaction, "_review_visible_regions", ACTUAL_VISUAL_REVIEW)
     monkeypatch.setattr(redaction, "ask_vision", AsyncMock(side_effect=[
         no_findings, no_findings,
-        json.dumps({"redactions": [{"type": "private_name", "bbox": [.2, .5, .4, .65],
+        json.dumps({"redactions": [{"type": "private_name", "bbox": [.2, .47, .55, .65],
                                     "value": "Synthetic handwriting"}], "uncertain": False}),
     ]))
     result = asyncio.run(redact_file(workspace, "scan.pdf"))
     assert result["page_results"][0]["additional_review_regions"] == 1
     assert result["pages_without_redactions"] == []
     with PdfReader(result["output_path"]).pages[0].images[0].image.convert("RGB") as image:
-        assert image.getpixel((int(image.width * .3), int(image.height * .75))) == (0, 0, 0)
+        assert image.getpixel((int(image.width * .3), int(image.height * .73))) == (0, 0, 0)
         assert image.getpixel((int(image.width * .3), int(image.height * .35))) != (0, 0, 0)
 
 
@@ -348,3 +350,75 @@ def test_handwritten_name_grounding_covers_all_words_when_ocr_omits_a_letter():
         assert output.getpixel((42, 110)) == (0, 0, 0)
         assert output.getpixel((145, 110)) == (0, 0, 0)
         assert output.getpixel((170, 110)) == (255, 255, 255)
+
+
+def positioned_text_pdf(*items):
+    stream = io.BytesIO()
+    canvas = Canvas(stream, pagesize=(200, 200))
+    for value, x, y in items:
+        canvas.setFillColorRGB(.8, 0, 0)
+        canvas.drawString(x, y, value)
+    canvas.showPage()
+    canvas.save()
+    return stream.getvalue()
+
+
+def test_corner_guess_is_replaced_by_all_visible_native_text_locations(prepared, monkeypatch):
+    workspace, vision = prepared
+    (workspace / "source.pdf").write_bytes(positioned_text_pdf(
+        ("Maja Novak", 36, 140), ("Maja Novak", 65, 50), ("JAVNO", 12, 14),
+    ))
+    vision.return_value = json.dumps({
+        "redactions": [{"type": "name", "value": "Maja Novak", "bbox": [.001, .001, .018, .018]}],
+        "uncertain": False,
+    })
+    result = asyncio.run(redact_file(workspace, "source.pdf"))
+    assert result["redaction_regions"] == 2
+    assert not result["withheld_pages"]
+    with PdfReader(result["output_path"]).pages[0].images[0].image.convert("RGB") as image:
+        assert image.getpixel((5, 5)) == (255, 255, 255)
+        assert image.getpixel((int(image.width * .25), int(image.height * .28))) == (0, 0, 0)
+        assert image.getpixel((int(image.width * .45), int(image.height * .73))) == (0, 0, 0)
+        with image.crop((0, int(image.height * .88), image.width, image.height)) as footer:
+            assert any(r > 140 and g < 80 and b < 80 for r, g, b in footer.getdata())
+
+
+def test_unresolved_blank_corner_hides_original_page_by_default(prepared, monkeypatch):
+    workspace, vision = prepared
+    monkeypatch.delenv("REDACTION_UNCERTAIN_PAGE_POLICY")
+    (workspace / "source.pdf").write_bytes(positioned_text_pdf(("Maja Novak", 70, 85)))
+    vision.return_value = json.dumps({
+        "redactions": [{"type": "name", "value": "Unknown value", "bbox": [.001, .001, .018, .018]}],
+        "uncertain": False,
+    })
+    result = asyncio.run(redact_file(workspace, "source.pdf"))
+    assert result["artifact_created"] and result["withheld_pages"] == [1]
+    assert result["redaction_regions"] == 0
+    assert "unconfirmed_mask_locations" in result["page_results"][0]["issues"]
+    assert "V celoti skrite strani: 1." in result["message_to_user"]
+    with PdfReader(result["output_path"]).pages[0].images[0].image.convert("RGB") as image:
+        with image.crop((0, 0, image.width, image.width)) as original_area:
+            assert original_area.getextrema() == ((0, 0), (0, 0), (0, 0))
+
+
+def test_vertical_margin_value_is_redacted_at_its_actual_position(prepared):
+    workspace, vision = prepared
+    stream = io.BytesIO()
+    canvas = Canvas(stream, pagesize=(200, 200))
+    canvas.translate(185, 53)
+    canvas.rotate(90)
+    canvas.setFont("Helvetica", 7)
+    canvas.drawString(0, 0, "AX-985123")
+    canvas.showPage()
+    canvas.save()
+    (workspace / "vertical.pdf").write_bytes(stream.getvalue())
+    vision.return_value = json.dumps({
+        "redactions": [{"type": "document_number", "value": "AX-985123", "bbox": [.01, .01, .04, .025]}],
+        "uncertain": False,
+    })
+    result = asyncio.run(redact_file(workspace, "vertical.pdf"))
+    assert not result["incomplete_pages"]
+    assert result["redaction_regions"] == 1
+    with PdfReader(result["output_path"]).pages[0].images[0].image.convert("RGB") as image:
+        assert image.getpixel((int(image.width * .91), int(image.height * .64))) == (0, 0, 0)
+        assert image.getpixel((10, 10)) == (255, 255, 255)

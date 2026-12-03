@@ -30,6 +30,8 @@ def review_summary(path: str, result: dict) -> str:
         f"Ustvarjena je nepotrjena kopija PDF za pregled: `{path}`.",
         f"Samodejno dodanih prekritij: {result['redaction_regions']}.",
     ]
+    if result["withheld_pages"]:
+        lines.append("V celoti skrite strani: " + ", ".join(map(str, result["withheld_pages"])) + ".")
     if result["incomplete_pages"]:
         lines.append("Nepopolno obdelane strani: " + ", ".join(map(str, result["incomplete_pages"])) + ".")
     if result["pages_without_redactions"]:
@@ -69,7 +71,10 @@ async def redact_pdf_personal_data(
         async with _render_lock, httpx.AsyncClient(timeout=90, trust_env=False) as client:
             transfer = WorkspaceTransfer(client, guid)
             content = await transfer.read_pdf(source.as_posix())
-            output, result = await redact_pdf(content, VisionConfig.from_env(), password=password)
+            output, result = await redact_pdf(
+                content, VisionConfig.from_env(), password=password,
+                uncertain_page_policy=os.getenv("REDACTION_UNCERTAIN_PAGE_POLICY", "withhold"),
+            )
             saved = await transfer.save_pdf(destination, output)
         return {
             **result,

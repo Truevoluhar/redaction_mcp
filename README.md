@@ -31,6 +31,10 @@ Iz mape `redaction_mcp` namesti odvisnosti iz `requirements.txt` in `pytest` ter
 PYTHONPATH=../agent_v6_deep:tests python -m pytest -q integration
 ```
 
-Pri drobnih oznakah OCR pregleda stran tudi v obeh navpičnih orientacijah. Položaj ponovljenega besedila se primerja z mestom, ki ga je označil model. Pri rokopisu se ime lahko poveže z zaporednimi besedami OCR tudi ob manjši napaki prepisa. Pri neskladnem položaju navpične številke s prednostjo uporabi OCR in označi stran za pregled. Pri nizki zanesljivosti OCR, manjkajočih prekritjih ali drugih zaznanih težavah vizualni model dodatno pregleda dva prekrivajoča se izreza že prekritih strani. Rezultat je vedno kopija za človeški pregled.
+## Zaznavanje in pregled
+
+MCP vključi vse zaznane osebne podatke, tudi imena v uradnih in poslovnih vlogah. Uporablja besedilno plast PDF-ja, OCR v štirih orientacijah ter vizualni pregled cele strani in dveh prekrivajočih se izrezov. Pri najdenih besedilnih vrednostih prekritje veže na dejansko lego vidnega besedila in prekrije tudi ponovitve. Pravokotnik brez vidne vsebine zavrne. Izhodni PDF je sestavljen iz obdelanih slik in nima izvorne besedilne plasti.
+
+Privzeto `REDACTION_UNCERTAIN_PAGE_POLICY=withhold` v celoti skrije strani z nerazrešenimi lokacijami, napakami zaznavanja ali brez prekritij. Seznam je v `withheld_pages`. Nastavitev `preview` ohrani delno obdelane strani z opozorilom samo za interni ročni pregled. Pri vseh rezultatih pred deljenjem preglej vse strani. Podatke, ki jih ne prepozna noben način zaznavanja, je še vedno mogoče spregledati.
 
 Za modele OpenAI GPT-4.1 uporabi `REDACTION_THINKING_CONTROL=none`. Qwen uporablja `chat_template_kwargs`.
