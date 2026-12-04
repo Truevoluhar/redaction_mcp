@@ -2,6 +2,7 @@
 import asyncio
 import logging
 import os
+from contextlib import asynccontextmanager
 from pathlib import PurePosixPath
 
 import httpx
@@ -23,6 +24,25 @@ mcp = FastMCP(
     ),
 )
 _render_lock = asyncio.Lock()
+
+
+def workspace_path(path: str) -> PurePosixPath:
+    normalized = PurePosixPath("/" + path.lstrip("/"))
+    if normalized.parts[:2] == ("/", "workspace"):
+        return PurePosixPath("/", *normalized.parts[2:])
+    return normalized
+
+
+@asynccontextmanager
+async def render_slot():
+    try:
+        await asyncio.wait_for(_render_lock.acquire(), timeout=10)
+    except TimeoutError:
+        raise RedactionError("The redaction service is processing another PDF. Try again after it completes.") from None
+    try:
+        yield
+    finally:
+        _render_lock.release()
 
 
 def review_summary(path: str, result: dict) -> str:
@@ -52,28 +72,30 @@ async def redact_pdf_personal_data(
 ) -> dict:
     """Redact personal data from a PDF in the user's workspace and write a review copy.
 
-    Use this directly for scanned, electronic or mixed PDFs. A text layer or
-    prior inspection is unnecessary. Supply the workspace path as path and
+    Call this once per document for scanned, electronic or mixed PDFs.
+    The tool handles image and text coordinates internally. Supply the workspace path as path and
     optionally an output_path under /exports and the encrypted PDF's password.
     Report the returned output_path and review summary even for partial results.
     Never report detected personal values or the password.
+    If retryable is false, report the error and stop.
     """
     try:
-        source = PurePosixPath("/" + path.lstrip("/"))
+        source = workspace_path(path)
         if source == PurePosixPath("/") or ".." in source.parts:
             raise RedactionError("Invalid workspace input path.")
-        destination = PurePosixPath("/" + (output_path or f"/exports/{source.stem}_redacted_review_required.pdf").lstrip("/"))
+        destination = workspace_path(output_path or f"/exports/{source.stem}_redacted_review_required.pdf")
         if destination.parts[:2] != ("/", "exports") or ".." in destination.parts or destination.suffix.lower() != ".pdf":
             raise RedactionError("Use a PDF destination under /exports/.")
         if not guid:
             raise RedactionError("Workspace redaction requires an authenticated user session.")
 
-        async with _render_lock, httpx.AsyncClient(timeout=90, trust_env=False) as client:
+        async with render_slot(), httpx.AsyncClient(timeout=httpx.Timeout(30, connect=5), trust_env=False) as client:
             transfer = WorkspaceTransfer(client, guid)
             content = await transfer.read_pdf(source.as_posix())
             output, result = await redact_pdf(
                 content, VisionConfig.from_env(), password=password,
                 uncertain_page_policy=os.getenv("REDACTION_UNCERTAIN_PAGE_POLICY", "withhold"),
+                review_crops=os.getenv("REDACTION_REVIEW_CROPS", "").lower() == "true",
             )
             saved = await transfer.save_pdf(destination, output)
         return {
@@ -85,10 +107,11 @@ async def redact_pdf_personal_data(
             "message_to_user": review_summary(saved, result),
         }
     except RedactionError as exc:
-        return {"artifact_created": False, "error": str(exc)}
+        LOGGER.info("PDF redaction stopped: %s", exc)
+        return {"artifact_created": False, "retryable": False, "error": str(exc)}
     except Exception as exc:
         LOGGER.error("Workspace PDF redaction failed: %s", type(exc).__name__)
-        return {"artifact_created": False, "error": "PDF redaction failed in the MCP service. Check the service logs."}
+        return {"artifact_created": False, "retryable": False, "error": "PDF redaction failed in the MCP service. Check the service logs."}
 
 
 if __name__ == "__main__":

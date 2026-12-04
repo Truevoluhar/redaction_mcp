@@ -5,8 +5,10 @@ import io
 import json
 import logging
 import re
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from difflib import SequenceMatcher
+from time import perf_counter
 from typing import Any
 
 from PIL import Image, ImageDraw
@@ -355,40 +357,45 @@ def _ocr_boxes(image: Image.Image) -> tuple[list[dict[str, Any]], str]:
         import pytesseract
         from pytesseract import Output
 
-        words: list[dict[str, Any]] = []
         width, height = image.size
-        with image.convert("L") as gray, ImageOps.autocontrast(gray) as contrast:
-            for angle in (0, 90, 180, 270):
-                with contrast.rotate(angle, expand=True) as oriented:
-                    data = pytesseract.image_to_data(
-                        oriented, lang="slv+eng", config="--psm 11",
-                        output_type=Output.DICT, timeout=15,
-                    )
-                for index, text in enumerate(data.get("text", [])):
-                    clean = str(text).strip()
-                    if not clean:
-                        continue
-                    left, top, box_width, box_height = (
-                        int(data[key][index]) for key in ("left", "top", "width", "height")
-                    )
-                    if angle == 90:
-                        left, top, box_width, box_height = width - top - box_height, left, box_height, box_width
-                    elif angle == 180:
-                        left, top = width - left - box_width, height - top - box_height
-                    elif angle == 270:
-                        left, top, box_width, box_height = top, height - left - box_width, box_height, box_width
-                    words.append({
-                        "text": clean,
-                        "left": left,
-                        "top": top,
-                        "width": box_width,
-                        "height": box_height,
-                        "order": index,
-                        "angle": angle,
-                        "confidence": float(data["conf"][index]),
-                        "line": (angle, int(data["block_num"][index]), int(data["par_num"][index]),
-                                 int(data["line_num"][index])),
-                    })
+
+        def recognize(oriented_image, angle):
+            with oriented_image:
+                data = pytesseract.image_to_data(
+                    oriented_image, lang="slv+eng", config="--psm 11",
+                    output_type=Output.DICT, timeout=10,
+                )
+            words = []
+            for index, text in enumerate(data.get("text", [])):
+                clean = str(text).strip()
+                if not clean:
+                    continue
+                left, top, box_width, box_height = (
+                    int(data[key][index]) for key in ("left", "top", "width", "height")
+                )
+                if angle == 90:
+                    left, top, box_width, box_height = width - top - box_height, left, box_height, box_width
+                elif angle == 180:
+                    left, top = width - left - box_width, height - top - box_height
+                elif angle == 270:
+                    left, top, box_width, box_height = top, height - left - box_width, box_height, box_width
+                words.append({
+                    "text": clean,
+                    "left": left,
+                    "top": top,
+                    "width": box_width,
+                    "height": box_height,
+                    "order": index,
+                    "angle": angle,
+                    "confidence": float(data["conf"][index]),
+                    "line": (angle, int(data["block_num"][index]), int(data["par_num"][index]),
+                             int(data["line_num"][index])),
+                })
+            return words
+
+        with image.convert("L") as gray, ImageOps.autocontrast(gray) as contrast, ThreadPoolExecutor(max_workers=2) as pool:
+            passes = [pool.submit(recognize, contrast.rotate(angle, expand=True), angle) for angle in (0, 90, 180, 270)]
+            words = [word for task in passes for word in task.result()]
     except Exception as exc:
         raise RedactionError("OCR verification failed; the PDF is not marked as complete.") from exc
 
@@ -786,6 +793,7 @@ async def redact_pdf(
     provider: Any,
     password: str | None = None,
     uncertain_page_policy: str = "withhold",
+    review_crops: bool = False,
 ) -> tuple[bytes, dict[str, Any]]:
     import pypdfium2 as pdfium
     from pypdf import PdfReader
@@ -837,6 +845,7 @@ async def redact_pdf(
                 )
 
                 image_content = await _run_page_work(_vision_image_bytes, original)
+                started = perf_counter()
                 issues: list[str] = []
                 try:
                     ocr_words, _ = await _run_page_work(_ocr_boxes, original)
@@ -845,11 +854,13 @@ async def redact_pdf(
                     ocr_words = []
                     issues.append("ocr_unavailable")
                     LOGGER.warning("PDF OCR unavailable: page=%s error_type=%s", page_number, type(exc).__name__)
+                LOGGER.info("PDF OCR completed: page=%s elapsed=%.2fs", page_number, perf_counter() - started)
                 text_words = [*native_words, *ocr_words]
                 # Provide recognized text as evidence, retaining the image for handwriting and graphics.
                 native_text = " ".join(word["text"] for word in native_words)[:6_000]
                 ocr_text = " ".join(word["text"] for word in ocr_words if word.get("confidence", 0) >= 40)[:6_000]
                 transcript = json.dumps({"pdf_text": native_text, "ocr_text": ocr_text}, ensure_ascii=False)
+                started = perf_counter()
                 try:
                     detection_text = await ask_vision(
                         provider, image_content,
@@ -861,6 +872,7 @@ async def redact_pdf(
                 except Exception as exc:
                     detection_text = exc
 
+                LOGGER.info("PDF vision completed: page=%s elapsed=%.2fs", page_number, perf_counter() - started)
                 if isinstance(detection_text, VisionResponseTruncated):
                     detection_data = _recover_truncated_detections(detection_text.partial_content)
                     issues.append("vision_response_truncated")
@@ -906,22 +918,23 @@ async def redact_pdf(
                 redacted = await _run_page_work(_apply_regions, original, detections, ocr_words=[])
                 review_count = 0
                 try:
-                    additional, review_uncertain = await _review_visible_regions(provider, redacted, page_number)
-                    additional, conflicting_numbers = _reconcile_document_regions(additional, ocr_detections)
-                    if conflicting_numbers and "document_number_location_conflict" not in issues:
-                        issues.append("document_number_location_conflict")
-                    additional, blank_boxes = await _run_page_work(_ground_regions, original, additional, text_words)
-                    existing = {region.bbox for region in detections}
-                    additional = [region for region in additional if region.bbox not in existing]
-                    if review_uncertain or blank_boxes:
-                        issues.append("visual_review_incomplete")
-                        rejected_count += blank_boxes
-                    if additional:
-                        updated = await _run_page_work(_apply_regions, redacted, additional, ocr_words=[])
-                        redacted.close()
-                        redacted = updated
-                        detections.extend(additional)
-                        review_count = len(additional)
+                    if review_crops:
+                        additional, review_uncertain = await _review_visible_regions(provider, redacted, page_number)
+                        additional, conflicting_numbers = _reconcile_document_regions(additional, ocr_detections)
+                        if conflicting_numbers and "document_number_location_conflict" not in issues:
+                            issues.append("document_number_location_conflict")
+                        additional, blank_boxes = await _run_page_work(_ground_regions, original, additional, text_words)
+                        existing = {region.bbox for region in detections}
+                        additional = [region for region in additional if region.bbox not in existing]
+                        if review_uncertain or blank_boxes:
+                            issues.append("visual_review_incomplete")
+                            rejected_count += blank_boxes
+                        if additional:
+                            updated = await _run_page_work(_apply_regions, redacted, additional, ocr_words=[])
+                            redacted.close()
+                            redacted = updated
+                            detections.extend(additional)
+                            review_count = len(additional)
                     if any(region.value and not region.localized for region in detections):
                         issues.append("unconfirmed_text_location")
                     if not detections:

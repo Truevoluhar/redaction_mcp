@@ -33,7 +33,7 @@ PYTHONPATH=../agent_v6_deep:tests python -m pytest -q integration
 
 ## Zaznavanje in pregled
 
-MCP vključi vse zaznane osebne podatke, tudi imena v uradnih in poslovnih vlogah. Uporablja besedilno plast PDF-ja, OCR v štirih orientacijah ter vizualni pregled cele strani in dveh prekrivajočih se izrezov. Pri najdenih besedilnih vrednostih prekritje veže na dejansko lego vidnega besedila in prekrije tudi ponovitve. Pravokotnik brez vidne vsebine zavrne. Izhodni PDF je sestavljen iz obdelanih slik in nima izvorne besedilne plasti.
+MCP vključi vse zaznane osebne podatke, tudi imena v uradnih in poslovnih vlogah. Uporablja besedilno plast PDF-ja, OCR v štirih orientacijah ter en vizualni pregled cele strani. Z `REDACTION_REVIEW_CROPS=true` lahko za zahtevne dokumente vključiš še dva dodatna vizualna klica na stran. Privzeti `REDACTION_VISION_TIMEOUT=35` omeji trajanje posameznega vizualnega klica v sekundah. Pri najdenih besedilnih vrednostih prekritje veže na dejansko lego vidnega besedila in prekrije tudi ponovitve. Pravokotnik brez vidne vsebine zavrne. Izhodni PDF je sestavljen iz obdelanih slik in nima izvorne besedilne plasti.
 
 Privzeto `REDACTION_UNCERTAIN_PAGE_POLICY=withhold` v celoti skrije strani z nerazrešenimi lokacijami, napakami zaznavanja ali brez prekritij. Seznam je v `withheld_pages`. Nastavitev `preview` ohrani delno obdelane strani z opozorilom samo za interni ročni pregled. Pri vseh rezultatih pred deljenjem preglej vse strani. Podatke, ki jih ne prepozna noben način zaznavanja, je še vedno mogoče spregledati.
 

@@ -1,4 +1,5 @@
 """Vision inference for redaction through the Bifrost chat API."""
+import asyncio
 import base64
 import os
 from dataclasses import dataclass
@@ -30,7 +31,7 @@ class VisionConfig:
             os.environ["REDACTION_BIFROST_KEY"],
             os.environ["REDACTION_BIFROST_MODEL"],
             int(os.getenv("REDACTION_MAX_OUTPUT_TOKENS", "4096")),
-            float(os.getenv("REDACTION_VISION_TIMEOUT", "90")),
+            float(os.getenv("REDACTION_VISION_TIMEOUT", "35")),
             os.getenv("REDACTION_VERIFY_TLS", "true").lower() != "false",
             os.getenv("REDACTION_THINKING_CONTROL", "chat_template_kwargs"),
         )
@@ -69,7 +70,7 @@ async def ask_vision(provider, image_content, prompt, *, mime_type, operation, r
         "x-bf-mcp-include-tools": "",
         "x-bf-mcp-include-clients": "",
     }
-    async with httpx.AsyncClient(verify=provider.verify_tls, timeout=provider.timeout) as client:
+    async with asyncio.timeout(provider.timeout), httpx.AsyncClient(verify=provider.verify_tls, timeout=provider.timeout) as client:
         response = await client.post(f"{provider.base_url}/chat/completions", json=body, headers=headers)
         response.raise_for_status()
     choice = response.json()["choices"][0]

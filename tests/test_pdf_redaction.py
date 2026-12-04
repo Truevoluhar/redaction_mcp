@@ -50,7 +50,7 @@ def source_pdf(kind):
     return content
 
 
-async def redact_file(workspace, path, *, password=None):
+async def redact_file(workspace, path, *, password=None, output_path=None):
     async def read_pdf(source):
         return (workspace / source.lstrip("/")).read_bytes()
 
@@ -61,7 +61,7 @@ async def redact_file(workspace, path, *, password=None):
         return destination.as_posix()
 
     transfer = SimpleNamespace(read_pdf=read_pdf, save_pdf=save_pdf)
-    args = {"path": path, "guid": "test-session", "password": password}
+    args = {"path": path, "guid": "test-session", "password": password, "output_path": output_path}
     with patch.object(server, "WorkspaceTransfer", return_value=transfer):
         result = await server.mcp.call_tool("redact_pdf_personal_data", args)
     if isinstance(result, tuple):
@@ -78,6 +78,7 @@ def prepared(tmp_path, monkeypatch):
     workspace = tmp_path / 'workspace'
     workspace.mkdir()
     monkeypatch.setenv("REDACTION_UNCERTAIN_PAGE_POLICY", "preview")
+    monkeypatch.delenv("REDACTION_REVIEW_CROPS", raising=False)
     monkeypatch.setattr(server.VisionConfig, 'from_env', lambda: SimpleNamespace())
     monkeypatch.setattr(server, '_render_lock', asyncio.Lock())
     vision = AsyncMock(return_value=DETECTION)
@@ -311,6 +312,7 @@ def test_second_visual_pass_covers_missed_data_and_maps_crop_coordinates(prepare
     workspace, _ = prepared
     (workspace / "scan.pdf").write_bytes(positioned_text_pdf(("Synthetic handwriting", 47, 48)))
     no_findings = '{"redactions":[],"uncertain":false}'
+    monkeypatch.setenv("REDACTION_REVIEW_CROPS", "true")
     monkeypatch.setattr(redaction, "_review_visible_regions", ACTUAL_VISUAL_REVIEW)
     monkeypatch.setattr(redaction, "ask_vision", AsyncMock(side_effect=[
         no_findings, no_findings,
@@ -422,3 +424,27 @@ def test_vertical_margin_value_is_redacted_at_its_actual_position(prepared):
     with PdfReader(result["output_path"]).pages[0].images[0].image.convert("RGB") as image:
         assert image.getpixel((int(image.width * .91), int(image.height * .64))) == (0, 0, 0)
         assert image.getpixel((10, 10)) == (255, 255, 255)
+
+
+def test_one_visual_call_accepts_shell_workspace_aliases(prepared, monkeypatch):
+    workspace, vision = prepared
+    (workspace / "source.pdf").write_bytes(source_pdf("electronic"))
+    review = AsyncMock(side_effect=AssertionError("Default processing ran extra visual review"))
+    monkeypatch.setattr(redaction, "_review_visible_regions", review)
+    result = asyncio.run(redact_file(
+        workspace, "/workspace/source.pdf", output_path="/workspace/exports/output.pdf",
+    ))
+    assert result["artifact_created"]
+    assert result["input_path"] == "/source.pdf"
+    assert result["output_path"] == workspace / "exports/output.pdf"
+    assert result["output_path"].is_file()
+    assert vision.await_count == 1
+    review.assert_not_awaited()
+
+
+def test_invalid_destination_fails_without_processing(prepared):
+    workspace, vision = prepared
+    result = asyncio.run(redact_file(workspace, "/source.pdf", output_path="/workspace/exports/../output.pdf"))
+    assert not result["artifact_created"]
+    assert result["retryable"] is False
+    vision.assert_not_awaited()
